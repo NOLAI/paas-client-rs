@@ -1,6 +1,7 @@
 use clap::{Arg, Command};
-use libpep::data::simple::{ElGamalEncrypted, EncryptedPseudonym};
-use libpep::factors::PseudonymizationDomain;
+use libpep::contexts::PseudonymizationDomain;
+use libpep::data::simple::{ElGamalEncryptable, ElGamalEncrypted, EncryptedPseudonym};
+use libpep::keys::{PseudonymSessionPublicKey, PublicKey};
 use paas_client::pseudonym_service::PseudonymService;
 use paas_client::sessions::EncryptionContexts;
 
@@ -30,6 +31,12 @@ pub fn command() -> Command {
                 .help("The target domain of the pseudonym")
                 .required(true)
                 .index(4),
+        )
+        .arg(
+            Arg::new("public_key")
+                .help("The public key the pseudonym is encrypted under")
+                .required(true)
+                .index(5),
         )
         .arg(
             Arg::new("no_decrypt")
@@ -65,16 +72,29 @@ pub async fn execute(matches: &clap::ArgMatches, service: &mut PseudonymService)
         .get_one::<String>("domain_from")
         .expect("domain_from is required");
 
-    let domain_from = PseudonymizationDomain::from(domain_from_str);
+    let domain_from = PseudonymizationDomain::from(domain_from_str.as_str());
 
     let domain_to_str = matches
         .get_one::<String>("domain_to")
         .expect("domain_to is required");
 
-    let domain_to = PseudonymizationDomain::from(domain_to_str);
+    let domain_to = PseudonymizationDomain::from(domain_to_str.as_str());
+
+    let public_key_str = matches
+        .get_one::<String>("public_key")
+        .expect("public_key is required");
+
+    let public_key =
+        PseudonymSessionPublicKey::from_hex(public_key_str).expect("Failed to decode public_key");
 
     let result = service
-        .pseudonymize(&encrypted_pseudonym, &sessions, &domain_from, &domain_to)
+        .pseudonymize(
+            &encrypted_pseudonym,
+            &public_key,
+            &sessions,
+            &domain_from,
+            &domain_to,
+        )
         .await
         .expect("Failed to pseudonymize");
 

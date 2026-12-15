@@ -2,21 +2,23 @@ use crate::auth::SystemAuths;
 use crate::sessions::EncryptionContexts;
 use crate::transcryptor_client::{TranscryptorClient, TranscryptorError};
 use libpep::client::{Client, Distributed};
+use libpep::contexts::PseudonymizationDomain;
+use libpep::data::batch::{BatchError, Batchable, EncryptedBatch};
 use libpep::data::traits::{
-    BatchEncryptable, Encryptable, Encrypted, HasStructure, Pseudonymizable, Rekeyable,
-    Transcryptable,
+    Encryptable, Encrypted, HasStructure, Pseudonymizable, Rekeyable, Transcryptable,
 };
-use libpep::factors::PseudonymizationDomain;
+use libpep::group::Ristretto255;
 use libpep::keys::distribution::SessionKeyShares;
-use libpep::keys::{KeyProvider, SessionKeys};
-use libpep::transcryptor::BatchError;
+use libpep::keys::{KeyProvider, SessionKeys, SessionPublicKeys};
 use paas_api::config::PAASConfig;
 use paas_api::paths::ApiPath;
 use paas_api::status::SystemId;
+use paas_api::transcrypt::PublicKeyOf;
 use rand_core::{CryptoRng, Rng};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
+use tracing::instrument;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PseudonymServiceError {
@@ -43,6 +45,41 @@ pub struct PseudonymService {
     pub(crate) config: PAASConfig,
     pub(crate) transcryptors: Vec<TranscryptorClient>,
     pep_crypto_client: Option<Client>,
+}
+
+/// Pass data through all transcryptors in turn. If one of them does not know our session (any more), start
+/// a new session with it and try again.
+macro_rules! through_transcryptors {
+    ($self:ident, $sessions_from:ident, |$transcryptor:ident, $from:ident, $to:ident| $data:ident = $call:expr) => {
+        if $self.pep_crypto_client.is_none() {
+            $self.init().await?;
+        }
+        for i in 0..$self.transcryptors.len() {
+            let system_id = &$self.transcryptors[i].config.system_id;
+            let $from = $sessions_from
+                .get(system_id)
+                .ok_or_else(|| PseudonymServiceError::MissingSession(system_id.clone()))?;
+
+            let mut result = {
+                let $transcryptor = &$self.transcryptors[i];
+                let $to = $transcryptor
+                    .session_id
+                    .as_ref()
+                    .ok_or(PseudonymServiceError::UninitializedTranscryptor)?;
+                $call.await
+            };
+            if let Err(TranscryptorError::InvalidSession(_)) = result {
+                $self.refresh_session(i).await?;
+                let $transcryptor = &$self.transcryptors[i];
+                let $to = $transcryptor
+                    .session_id
+                    .as_ref()
+                    .ok_or(PseudonymServiceError::UninitializedTranscryptor)?;
+                result = $call.await;
+            }
+            $data = result?;
+        }
+    };
 }
 
 pub type SessionKeySharess = HashMap<SystemId, SessionKeyShares>;
@@ -171,7 +208,7 @@ impl PseudonymService {
         Ok(Self {
             config,
             transcryptors,
-            pep_crypto_client: Some(Client::restore(session_keys)),
+            pep_crypto_client: Some(Client::new(session_keys)),
         })
     }
 
@@ -184,7 +221,7 @@ impl PseudonymService {
             .pep_crypto_client
             .as_ref()
             .ok_or(PseudonymServiceError::UninitializedClient)?
-            .dump();
+            .keys();
 
         let mut session_key_shares = HashMap::new();
         for transcryptor in &self.transcryptors {
@@ -254,368 +291,158 @@ impl PseudonymService {
         Ok(())
     }
 
+    /// Start new sessions with all transcryptors. Transcryptors end a session some time after its start, also
+    /// when it is in use. Renewing sessions before that saves the first request afterwards three calls
+    /// per transcryptor instead of one.
+    ///
+    /// If this fails or is cancelled halfway, the service remains usable.
+    #[instrument(skip_all, err)]
+    pub async fn renew_sessions(&mut self) -> Result<(), PseudonymServiceError> {
+        if self.pep_crypto_client.is_none() {
+            return self.init().await;
+        }
+        for i in 0..self.transcryptors.len() {
+            self.refresh_session(i).await?;
+        }
+        Ok(())
+    }
+
+    /// The public keys of the current session. Whoever transcrypts something that was encrypted with
+    /// [encrypt](Self::encrypt) needs them, so send them along. A batch contains its key already.
+    pub fn public_keys(&self) -> Result<SessionPublicKeys, PseudonymServiceError> {
+        Ok(self
+            .pep_crypto_client
+            .as_ref()
+            .ok_or(PseudonymServiceError::UninitializedClient)?
+            .keys()
+            .public())
+    }
+
     // TODO add a way to change the order of transcryptors, and add a way to add new transcryptors
 
     /// Transform an encrypted pseudonym into your own pseudonym.
+    /// `public_key` is the key it is encrypted under: the [public key](Self::public_keys) of the sender.
     pub async fn pseudonymize<T>(
         &mut self,
-        encrypted_pseudonym: &T,
+        encrypted: &T,
+        public_key: &PublicKeyOf<T>,
         sessions_from: &EncryptionContexts,
         domain_from: &PseudonymizationDomain,
         domain_to: &PseudonymizationDomain,
     ) -> Result<T, PseudonymServiceError>
     where
         T: Pseudonymizable + DeserializeOwned + Serialize + Clone + ApiPath,
+        PublicKeyOf<T>: DeserializeOwned + Serialize,
     {
-        if self.pep_crypto_client.is_none() {
-            self.init().await?;
-        }
-
-        let mut transcrypted = encrypted_pseudonym.clone();
-
-        for i in 0..self.transcryptors.len() {
-            let system_id = &self.transcryptors[i].config.system_id;
-            let session_from = sessions_from
-                .get(system_id)
-                .ok_or_else(|| PseudonymServiceError::MissingSession(system_id.clone()))?;
-
-            let session_id = match &self.transcryptors[i].session_id {
-                Some(id) => id.clone(),
-                None => return Err(PseudonymServiceError::UninitializedTranscryptor),
-            };
-
-            let result = self.transcryptors[i]
-                .pseudonymize(
-                    &transcrypted,
-                    domain_from,
-                    domain_to,
-                    session_from,
-                    &session_id,
-                )
-                .await;
-
-            transcrypted = match result {
-                Err(TranscryptorError::InvalidSession(_)) => {
-                    self.refresh_session(i).await?;
-
-                    let new_session_id = match &self.transcryptors[i].session_id {
-                        Some(id) => id.clone(),
-                        None => return Err(PseudonymServiceError::UninitializedTranscryptor),
-                    };
-                    self.transcryptors[i]
-                        .pseudonymize(
-                            &transcrypted,
-                            domain_from,
-                            domain_to,
-                            session_from,
-                            &new_session_id,
-                        )
-                        .await?
-                }
-                Err(err) => return Err(PseudonymServiceError::TranscryptorError(err)),
-                Ok(value) => value,
-            };
-        }
-
-        Ok(transcrypted)
+        let mut data = (encrypted.clone(), *public_key);
+        through_transcryptors!(self, sessions_from, |transcryptor, from, to| data =
+            transcryptor.pseudonymize(&data.0, &data.1, domain_from, domain_to, from, to));
+        Ok(data.0)
     }
 
     /// Transform a batch of encrypted pseudonyms into your own pseudonyms.
-    /// Notice that the order of the pseudonyms in the input and output vectors are NOT the same, to prevent linking.
-    /// If you need to preserve the order, you should call the [pseudonymize] method for each pseudonym individually. (TODO: add a feature flag to preserve order)
+    /// Notice that the order of the pseudonyms in the input and output are NOT the same, to prevent linking.
+    /// If you need to preserve the order, you should call the [pseudonymize](Self::pseudonymize) method for each pseudonym individually. (TODO: add a feature flag to preserve order)
     pub async fn pseudonymize_batch<T>(
         &mut self,
-        encrypted_pseudonyms: Vec<T>,
+        encrypted: EncryptedBatch<T>,
         sessions_from: &EncryptionContexts,
         domain_from: &PseudonymizationDomain,
         domain_to: &PseudonymizationDomain,
-    ) -> Result<Vec<T>, PseudonymServiceError>
+    ) -> Result<EncryptedBatch<T>, PseudonymServiceError>
     where
-        T: Pseudonymizable + DeserializeOwned + Serialize + Clone + ApiPath + HasStructure,
+        T: Pseudonymizable + HasStructure + DeserializeOwned + Serialize + Clone + ApiPath,
+        PublicKeyOf<T>: DeserializeOwned + Serialize,
     {
-        if self.pep_crypto_client.is_none() {
-            self.init().await?;
-        }
-
-        let mut transcrypted = encrypted_pseudonyms;
-
-        for i in 0..self.transcryptors.len() {
-            let system_id = &self.transcryptors[i].config.system_id;
-            let session_from = sessions_from
-                .get(system_id)
-                .ok_or_else(|| PseudonymServiceError::MissingSession(system_id.clone()))?;
-
-            let session_id = match &self.transcryptors[i].session_id {
-                Some(id) => id.clone(),
-                None => return Err(PseudonymServiceError::UninitializedTranscryptor),
-            };
-
-            let result = self.transcryptors[i]
-                .pseudonymize_batch(
-                    transcrypted.clone(),
-                    domain_from,
-                    domain_to,
-                    session_from,
-                    &session_id,
-                )
-                .await;
-
-            transcrypted = match result {
-                Err(TranscryptorError::InvalidSession(_)) => {
-                    self.refresh_session(i).await?;
-
-                    let new_session_id = match &self.transcryptors[i].session_id {
-                        Some(id) => id.clone(),
-                        None => return Err(PseudonymServiceError::UninitializedTranscryptor),
-                    };
-                    self.transcryptors[i]
-                        .pseudonymize_batch(
-                            transcrypted,
-                            domain_from,
-                            domain_to,
-                            session_from,
-                            &new_session_id,
-                        )
-                        .await?
-                }
-                Err(err) => return Err(PseudonymServiceError::TranscryptorError(err)),
-                Ok(value) => value,
-            };
-        }
-
-        Ok(transcrypted)
+        let mut batch = encrypted;
+        through_transcryptors!(self, sessions_from, |transcryptor, from, to| batch =
+            transcryptor.pseudonymize_batch(
+                batch.clone(),
+                domain_from,
+                domain_to,
+                from,
+                to
+            ));
+        Ok(batch)
     }
 
     /// Transform an encrypted data point encrypted in one session into a data point you can decrypt.
+    /// `public_key` is the key it is encrypted under: the [public key](Self::public_keys) of the sender.
     pub async fn rekey<T>(
         &mut self,
-        encrypted_data_point: &T,
+        encrypted: &T,
+        public_key: &PublicKeyOf<T>,
         sessions_from: &EncryptionContexts,
     ) -> Result<T, PseudonymServiceError>
     where
         T: Rekeyable + DeserializeOwned + Serialize + Clone + ApiPath,
+        PublicKeyOf<T>: DeserializeOwned + Serialize,
     {
-        if self.pep_crypto_client.is_none() {
-            self.init().await?;
-        }
-
-        let mut transcrypted = encrypted_data_point.clone();
-
-        for i in 0..self.transcryptors.len() {
-            let system_id = &self.transcryptors[i].config.system_id;
-            let session_from = sessions_from
-                .get(system_id)
-                .ok_or_else(|| PseudonymServiceError::MissingSession(system_id.clone()))?;
-
-            let session_id = match &self.transcryptors[i].session_id {
-                Some(id) => id.clone(),
-                None => return Err(PseudonymServiceError::UninitializedTranscryptor),
-            };
-
-            let result = self.transcryptors[i]
-                .rekey(&transcrypted, session_from, &session_id)
-                .await;
-
-            transcrypted = match result {
-                Err(TranscryptorError::InvalidSession(_)) => {
-                    self.refresh_session(i).await?;
-
-                    let new_session_id = match &self.transcryptors[i].session_id {
-                        Some(id) => id.clone(),
-                        None => return Err(PseudonymServiceError::UninitializedTranscryptor),
-                    };
-                    self.transcryptors[i]
-                        .rekey(&transcrypted, session_from, &new_session_id)
-                        .await?
-                }
-                Err(err) => return Err(PseudonymServiceError::TranscryptorError(err)),
-                Ok(value) => value,
-            };
-        }
-
-        Ok(transcrypted)
+        let mut data = (encrypted.clone(), *public_key);
+        through_transcryptors!(self, sessions_from, |transcryptor, from, to| data =
+            transcryptor.rekey(&data.0, &data.1, from, to));
+        Ok(data.0)
     }
+
     /// Transform a batch of encrypted data points encrypted in one session into data points you can decrypt.
-    /// Notice that the order of the data points in the input and output vectors are NOT the same, to prevent linking.
-    /// If you need to preserve the order, you should call the [rekey] method for each data point individually. (TODO: add a feature flag to preserve order)
+    /// Notice that the order of the data points in the input and output are NOT the same, to prevent linking.
+    /// If you need to preserve the order, you should call the [rekey](Self::rekey) method for each data point individually. (TODO: add a feature flag to preserve order)
     pub async fn rekey_batch<T>(
         &mut self,
-        encrypted_data_points: Vec<T>,
+        encrypted: EncryptedBatch<T>,
         sessions_from: &EncryptionContexts,
-    ) -> Result<Vec<T>, PseudonymServiceError>
+    ) -> Result<EncryptedBatch<T>, PseudonymServiceError>
     where
-        T: Rekeyable + DeserializeOwned + Serialize + Clone + ApiPath + HasStructure,
+        T: Rekeyable + HasStructure + DeserializeOwned + Serialize + Clone + ApiPath,
+        PublicKeyOf<T>: DeserializeOwned + Serialize,
     {
-        if self.pep_crypto_client.is_none() {
-            self.init().await?;
-        }
-
-        let mut transcrypted = encrypted_data_points;
-
-        for i in 0..self.transcryptors.len() {
-            let system_id = &self.transcryptors[i].config.system_id;
-            let session_from = sessions_from
-                .get(system_id)
-                .ok_or_else(|| PseudonymServiceError::MissingSession(system_id.clone()))?;
-
-            let session_id = match &self.transcryptors[i].session_id {
-                Some(id) => id.clone(),
-                None => return Err(PseudonymServiceError::UninitializedTranscryptor),
-            };
-
-            let result = self.transcryptors[i]
-                .rekey_batch(transcrypted.clone(), session_from, &session_id)
-                .await;
-
-            transcrypted = match result {
-                Err(TranscryptorError::InvalidSession(_)) => {
-                    self.refresh_session(i).await?;
-
-                    let new_session_id = match &self.transcryptors[i].session_id {
-                        Some(id) => id.clone(),
-                        None => return Err(PseudonymServiceError::UninitializedTranscryptor),
-                    };
-                    self.transcryptors[i]
-                        .rekey_batch(transcrypted, session_from, &new_session_id)
-                        .await?
-                }
-                Err(err) => return Err(PseudonymServiceError::TranscryptorError(err)),
-                Ok(value) => value,
-            };
-        }
-
-        Ok(transcrypted)
+        let mut batch = encrypted;
+        through_transcryptors!(self, sessions_from, |transcryptor, from, to| batch =
+            transcryptor.rekey_batch(batch.clone(), from, to));
+        Ok(batch)
     }
+
     /// Transform a single encrypted data item into data you can decrypt.
+    /// `public_key` is the key it is encrypted under: the [public key](Self::public_keys) of the sender.
     pub async fn transcrypt<T>(
         &mut self,
         encrypted: &T,
+        public_key: &PublicKeyOf<T>,
         sessions_from: &EncryptionContexts,
         domain_from: &PseudonymizationDomain,
         domain_to: &PseudonymizationDomain,
     ) -> Result<T, PseudonymServiceError>
     where
         T: Transcryptable + DeserializeOwned + Serialize + Clone + ApiPath,
+        PublicKeyOf<T>: DeserializeOwned + Serialize,
     {
-        if self.pep_crypto_client.is_none() {
-            self.init().await?;
-        }
-
-        let mut transcrypted = encrypted.clone();
-
-        for i in 0..self.transcryptors.len() {
-            let system_id = &self.transcryptors[i].config.system_id;
-            let session_from = sessions_from
-                .get(system_id)
-                .ok_or_else(|| PseudonymServiceError::MissingSession(system_id.clone()))?;
-
-            let session_id = match &self.transcryptors[i].session_id {
-                Some(id) => id.clone(),
-                None => return Err(PseudonymServiceError::UninitializedTranscryptor),
-            };
-
-            let result = self.transcryptors[i]
-                .transcrypt(
-                    &transcrypted,
-                    domain_from,
-                    domain_to,
-                    session_from,
-                    &session_id,
-                )
-                .await;
-
-            transcrypted = match result {
-                Err(TranscryptorError::InvalidSession(_)) => {
-                    self.refresh_session(i).await?;
-
-                    let new_session_id = match &self.transcryptors[i].session_id {
-                        Some(id) => id.clone(),
-                        None => return Err(PseudonymServiceError::UninitializedTranscryptor),
-                    };
-                    self.transcryptors[i]
-                        .transcrypt(
-                            &transcrypted,
-                            domain_from,
-                            domain_to,
-                            session_from,
-                            &new_session_id,
-                        )
-                        .await?
-                }
-                Err(err) => return Err(PseudonymServiceError::TranscryptorError(err)),
-                Ok(value) => value,
-            };
-        }
-
-        Ok(transcrypted)
+        let mut data = (encrypted.clone(), *public_key);
+        through_transcryptors!(self, sessions_from, |transcryptor, from, to| data =
+            transcryptor.transcrypt(&data.0, &data.1, domain_from, domain_to, from, to));
+        Ok(data.0)
     }
 
     /// Transform a batch of encrypted data for different entities into data you can decrypt.
-    /// Notice that the order of the entities in the input and output vectors are NOT the same, to prevent linking.
+    /// Notice that the order of the entities in the input and output are NOT the same, to prevent linking.
     pub async fn transcrypt_batch<T>(
         &mut self,
-        encrypted: Vec<T>,
+        encrypted: EncryptedBatch<T>,
         sessions_from: &EncryptionContexts,
         domain_from: &PseudonymizationDomain,
         domain_to: &PseudonymizationDomain,
-    ) -> Result<Vec<T>, PseudonymServiceError>
+    ) -> Result<EncryptedBatch<T>, PseudonymServiceError>
     where
-        T: Transcryptable + DeserializeOwned + Serialize + Clone + ApiPath + HasStructure,
+        T: Transcryptable + HasStructure + DeserializeOwned + Serialize + Clone + ApiPath,
+        PublicKeyOf<T>: DeserializeOwned + Serialize,
     {
-        if self.pep_crypto_client.is_none() {
-            self.init().await?;
-        }
-
-        let mut transcrypted = encrypted;
-
-        for i in 0..self.transcryptors.len() {
-            let system_id = &self.transcryptors[i].config.system_id;
-            let session_from = sessions_from
-                .get(system_id)
-                .ok_or_else(|| PseudonymServiceError::MissingSession(system_id.clone()))?;
-
-            let session_id = match &self.transcryptors[i].session_id {
-                Some(id) => id.clone(),
-                None => return Err(PseudonymServiceError::UninitializedTranscryptor),
-            };
-
-            let result = self.transcryptors[i]
-                .transcrypt_batch(
-                    transcrypted.clone(),
-                    domain_from,
-                    domain_to,
-                    session_from,
-                    &session_id,
-                )
-                .await;
-
-            transcrypted = match result {
-                Err(TranscryptorError::InvalidSession(_)) => {
-                    self.refresh_session(i).await?;
-
-                    let new_session_id = match &self.transcryptors[i].session_id {
-                        Some(id) => id.clone(),
-                        None => return Err(PseudonymServiceError::UninitializedTranscryptor),
-                    };
-                    self.transcryptors[i]
-                        .transcrypt_batch(
-                            transcrypted,
-                            domain_from,
-                            domain_to,
-                            session_from,
-                            &new_session_id,
-                        )
-                        .await?
-                }
-                Err(err) => return Err(PseudonymServiceError::TranscryptorError(err)),
-                Ok(value) => value,
-            };
-        }
-
-        Ok(transcrypted)
+        let mut batch = encrypted;
+        through_transcryptors!(self, sessions_from, |transcryptor, from, to| batch =
+            transcryptor.transcrypt_batch(batch.clone(), domain_from, domain_to, from, to));
+        Ok(batch)
     }
+
     /// Encrypt a message using the [Client]'s current session.
-    pub fn encrypt<R: Rng + CryptoRng, E: Encryptable + 'static>(
+    pub fn encrypt<R: Rng + CryptoRng, E: Encryptable<Group = Ristretto255>>(
         &mut self,
         message: &E,
         rng: &mut R,
@@ -635,12 +462,14 @@ impl PseudonymService {
     }
 
     /// Batch encrypt a vec of message using the [Client]'s current session.
-    pub fn encrypt_batch<R: Rng + CryptoRng, E: Encryptable + BatchEncryptable + 'static>(
+    #[instrument(skip_all, err, fields(count = message.len()))]
+    pub fn encrypt_batch<R: Rng + CryptoRng, E: Batchable<Group = Ristretto255>>(
         &mut self,
         message: &[E],
         rng: &mut R,
-    ) -> Result<(Vec<E::EncryptedType>, EncryptionContexts), PseudonymServiceError>
+    ) -> Result<(EncryptedBatch<E::EncryptedType>, EncryptionContexts), PseudonymServiceError>
     where
+        E::EncryptedType: HasStructure,
         SessionKeys: KeyProvider<E::PublicKeyType>,
     {
         let pep_client = self
@@ -672,7 +501,7 @@ impl PseudonymService {
     }
 
     /// Decrypt an encrypted message using the [Client]'s current session.
-    pub fn decrypt<E: Encrypted>(
+    pub fn decrypt<E: Encrypted<Group = Ristretto255>>(
         &mut self,
         encrypted: &E,
     ) -> Result<E::UnencryptedType, PseudonymServiceError>
@@ -688,7 +517,8 @@ impl PseudonymService {
     }
 
     /// Batch decrypt a vec of encrypted messages using the [Client]'s current session.
-    pub fn decrypt_batch<E: Encrypted>(
+    #[instrument(skip_all, err, fields(count = encrypted.len()))]
+    pub fn decrypt_batch<E: Encrypted<Group = Ristretto255>>(
         &mut self,
         encrypted: &[E],
     ) -> Result<Vec<E::UnencryptedType>, PseudonymServiceError>

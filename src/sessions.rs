@@ -1,6 +1,6 @@
 use base64::Engine;
 use base64::engine::general_purpose;
-use libpep::factors::EncryptionContext;
+use libpep::contexts::EncryptionContext;
 use paas_api::status::SystemId;
 use serde::de::Error;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};

@@ -1,13 +1,12 @@
 [package]
 name = "paas-client"
-version = "0.15.0"
+version = "0.16.0"
 authors = [
     "Job Doesburg <job@jobdoesburg.nl>",
     "Julian van der Horst <julian.vanderhorst@ru.nl"
 ]
 edition = "2024"
 license = "Apache-2.0"
-homepage = "https://github.com/NOLAI/paas-client-rs"
 repository = "https://github.com/NOLAI/paas-client-rs"
 documentation = "https://docs.rs/paas-client"
 description = "PEP Authorization API Service client"
@@ -26,21 +25,24 @@ default = ["build-binary"]
 build-binary = ["clap"]
 
 [dependencies]
-paas-api = "^0.12"
-libpep ="^0.12"
+paas-api = "^0.15"
+libpep = { version = "^0.15", features = ["parallel"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-rand_core = { version = "0.10.0-rc-5"}
+rand_core = "0.10"
 reqwest = { version = "0.13.1", features = ["json"] }
 clap = { version = "4.5.54", optional = true }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
-base64 = "0.22.1"
+base64 = "0.23"
 async-trait = "0.1.88"
 thiserror = "2.0.12"
 futures = "0.3.31"
-rand = "0.10.0-rc.7"
+rand = "0.10"
+tracing = "0.1"
 
 [dev-dependencies]
+actix-web = { version = "4", default-features = false, features = ["macros"] }
+paas-server = "^0.15"
 chrono = "0.4.40"
 tokio = { version = "1", features = ["full"] }
 mockito = "1.7.0"
