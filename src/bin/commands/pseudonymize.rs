@@ -100,10 +100,10 @@ pub async fn execute(matches: &clap::ArgMatches, service: &mut PseudonymService)
 
     if matches.get_flag("no_decrypt") {
         eprint!("Transcryption returned: ");
-        println!("{}", &result.to_base64());
+        println!("{}", result.to_base64());
     } else {
         let pseudonym = service.decrypt(&result).expect("Failed to decrypt");
         eprint!("Decrypted pseudonym: ");
-        println!("{}", &pseudonym.to_hex());
+        println!("{}", pseudonym.to_hex());
     }
 }
