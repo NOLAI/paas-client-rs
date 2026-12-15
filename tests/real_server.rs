@@ -9,6 +9,7 @@ use libpep::factors::{Factor, PseudonymizationSecret, RekeyingSecret};
 use libpep::keys::distribution::make_distributed_global_keys;
 use libpep::transcryptor::DistributedTranscryptor;
 use paas_api::config::{PAASConfig, TranscryptorConfig};
+use paas_client::JsonBatch;
 use paas_client::auth::{BearerTokenAuth, SystemAuths};
 use paas_client::pseudonym_service::PseudonymService;
 use paas_server::access_rules::{AccessRules, Permission};
@@ -205,7 +206,10 @@ impl Setup {
         let (batch, sessions) = from.encrypt_batch(&records, rng).unwrap();
         let (a, b) = domains();
         self.calls.store(0, Ordering::SeqCst);
-        let batch = to.transcrypt_batch(batch, &sessions, &a, &b).await.unwrap();
+        let batch = to
+            .transcrypt_batch(JsonBatch::encode(&batch).unwrap(), &sessions, &a, &b)
+            .await
+            .unwrap();
         let calls = self.calls.load(Ordering::SeqCst);
 
         assert_eq!(*batch.public_key(), to.public_keys().unwrap());
@@ -295,7 +299,10 @@ async fn an_empty_batch_needs_no_calls() {
         .unwrap();
     let (a, b) = domains();
     setup.calls.store(0, Ordering::SeqCst);
-    let result = to.transcrypt_batch(batch, &sessions, &a, &b).await.unwrap();
+    let result = to
+        .transcrypt_batch(JsonBatch::encode(&batch).unwrap(), &sessions, &a, &b)
+        .await
+        .unwrap();
     assert!(result.is_empty());
     assert_eq!(setup.calls.load(Ordering::SeqCst), 0);
 }

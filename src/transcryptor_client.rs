@@ -1,9 +1,9 @@
 use crate::auth::{Auth, AuthError, RequestBuilderExt};
 use libpep::contexts::{EncryptionContext, PseudonymizationDomain};
-use libpep::data::batch::EncryptedBatch;
 use libpep::data::traits::{HasStructure, Pseudonymizable, Rekeyable, Transcryptable};
 use libpep::keys::distribution::SessionKeyShares;
 use paas_api::config::{PAASConfig, TranscryptorConfig};
+use paas_api::json_batch::JsonBatch;
 use paas_api::paths::ApiPath;
 use paas_api::sessions::{EndSessionRequest, SessionResponse, StartSessionResponse};
 use paas_api::status::{StatusResponse, VersionInfo};
@@ -366,23 +366,18 @@ impl TranscryptorClient {
     }
 
     /// Ask the transcryptor to pseudonymize a batch of encrypted pseudonyms.
-    #[instrument(skip_all, err, fields(system_id = %self.config.system_id, count = encrypted.len()))]
+    #[instrument(skip_all, err, fields(system_id = %self.config.system_id, size = ?encrypted))]
     pub async fn pseudonymize_batch<T>(
         &self,
-        encrypted: EncryptedBatch<T>,
+        encrypted: JsonBatch<T>,
         domain_from: &PseudonymizationDomain,
         domain_to: &PseudonymizationDomain,
         session_from: &EncryptionContext,
         session_to: &EncryptionContext,
-    ) -> Result<EncryptedBatch<T>, TranscryptorError>
+    ) -> Result<JsonBatch<T>, TranscryptorError>
     where
-        T: Pseudonymizable + HasStructure + DeserializeOwned + Serialize + ApiPath,
-        PublicKeyOf<T>: DeserializeOwned + Serialize,
+        T: Pseudonymizable + HasStructure + ApiPath,
     {
-        if encrypted.is_empty() {
-            return Ok(encrypted);
-        }
-
         let request = PseudonymizationBatchRequest {
             encrypted,
             domain_from: domain_from.clone(),
@@ -424,21 +419,16 @@ impl TranscryptorClient {
     }
 
     /// Ask the transcryptor to rekey a batch of encrypted data points.
-    #[instrument(skip_all, err, fields(system_id = %self.config.system_id, count = encrypted.len()))]
+    #[instrument(skip_all, err, fields(system_id = %self.config.system_id, size = ?encrypted))]
     pub async fn rekey_batch<T>(
         &self,
-        encrypted: EncryptedBatch<T>,
+        encrypted: JsonBatch<T>,
         session_from: &EncryptionContext,
         session_to: &EncryptionContext,
-    ) -> Result<EncryptedBatch<T>, TranscryptorError>
+    ) -> Result<JsonBatch<T>, TranscryptorError>
     where
-        T: Rekeyable + HasStructure + DeserializeOwned + Serialize + ApiPath,
-        PublicKeyOf<T>: DeserializeOwned + Serialize,
+        T: Rekeyable + HasStructure + ApiPath,
     {
-        if encrypted.is_empty() {
-            return Ok(encrypted);
-        }
-
         let request = RekeyBatchRequest {
             encrypted,
             session_from: session_from.clone(),
@@ -482,23 +472,18 @@ impl TranscryptorClient {
     }
 
     /// Ask the transcryptor to transcrypt a batch of encrypted data items.
-    #[instrument(skip_all, err, fields(system_id = %self.config.system_id, count = encrypted.len()))]
+    #[instrument(skip_all, err, fields(system_id = %self.config.system_id, size = ?encrypted))]
     pub async fn transcrypt_batch<T>(
         &self,
-        encrypted: EncryptedBatch<T>,
+        encrypted: JsonBatch<T>,
         domain_from: &PseudonymizationDomain,
         domain_to: &PseudonymizationDomain,
         session_from: &EncryptionContext,
         session_to: &EncryptionContext,
-    ) -> Result<EncryptedBatch<T>, TranscryptorError>
+    ) -> Result<JsonBatch<T>, TranscryptorError>
     where
-        T: Transcryptable + HasStructure + DeserializeOwned + Serialize + ApiPath,
-        PublicKeyOf<T>: DeserializeOwned + Serialize,
+        T: Transcryptable + HasStructure + ApiPath,
     {
-        if encrypted.is_empty() {
-            return Ok(encrypted);
-        }
-
         let request = TranscryptionBatchRequest {
             encrypted,
             domain_from: domain_from.clone(),

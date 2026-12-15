@@ -41,7 +41,7 @@ service.init().await?;
 let (batch, sessions) = service.encrypt_batch(&records, &mut rand::rng())?;
 
 // The receiver has it transcrypted to its own domain and session, and decrypts it.
-let batch = service.transcrypt_batch(batch, &sessions, &domain_from, &domain_to).await?;
+let batch = service.transcrypt_batch(JsonBatch::encode(&batch)?, &sessions, &domain_from, &domain_to).await?;
 let records = service.decrypt_batch(&batch)?;
 
 // For a single item, send the public key of the sender along.

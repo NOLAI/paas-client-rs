@@ -11,6 +11,7 @@ use libpep::group::Ristretto255;
 use libpep::keys::distribution::SessionKeyShares;
 use libpep::keys::{KeyProvider, SessionKeys, SessionPublicKeys};
 use paas_api::config::PAASConfig;
+use paas_api::json_batch::JsonBatch;
 use paas_api::paths::ApiPath;
 use paas_api::status::SystemId;
 use paas_api::transcrypt::PublicKeyOf;
@@ -26,6 +27,8 @@ pub enum PseudonymServiceError {
     TranscryptorError(#[from] TranscryptorError),
     #[error(transparent)]
     BatchError(#[from] BatchError),
+    #[error("Invalid batch: {0}")]
+    InvalidBatch(#[from] serde_json::Error),
     #[error("No auth found for system {0}")]
     MissingAuth(SystemId),
     #[error("No session found for system {0}")]
@@ -45,6 +48,15 @@ pub struct PseudonymService {
     pub(crate) config: PAASConfig,
     pub(crate) transcryptors: Vec<TranscryptorClient>,
     pep_crypto_client: Option<Client>,
+}
+
+#[instrument(skip_all, err, fields(size = ?batch))]
+fn decode<T>(batch: &JsonBatch<T>) -> Result<EncryptedBatch<T>, serde_json::Error>
+where
+    T: Encrypted + HasStructure + DeserializeOwned,
+    PublicKeyOf<T>: DeserializeOwned,
+{
+    batch.decode()
 }
 
 /// Pass data through all transcryptors in turn. If one of them does not know our session (any more), start
@@ -341,19 +353,23 @@ impl PseudonymService {
     }
 
     /// Transform a batch of encrypted pseudonyms into your own pseudonyms.
+    /// The batch is only decoded at the end: in between, its JSON is passed on as it is.
     /// Notice that the order of the pseudonyms in the input and output are NOT the same, to prevent linking.
     /// If you need to preserve the order, you should call the [pseudonymize](Self::pseudonymize) method for each pseudonym individually. (TODO: add a feature flag to preserve order)
     pub async fn pseudonymize_batch<T>(
         &mut self,
-        encrypted: EncryptedBatch<T>,
+        encrypted: JsonBatch<T>,
         sessions_from: &EncryptionContexts,
         domain_from: &PseudonymizationDomain,
         domain_to: &PseudonymizationDomain,
     ) -> Result<EncryptedBatch<T>, PseudonymServiceError>
     where
-        T: Pseudonymizable + HasStructure + DeserializeOwned + Serialize + Clone + ApiPath,
-        PublicKeyOf<T>: DeserializeOwned + Serialize,
+        T: Pseudonymizable + HasStructure + DeserializeOwned + ApiPath,
+        PublicKeyOf<T>: DeserializeOwned,
     {
+        if encrypted.is_empty()? {
+            return Ok(encrypted.decode()?);
+        }
         let mut batch = encrypted;
         through_transcryptors!(self, sessions_from, |transcryptor, from, to| batch =
             transcryptor.pseudonymize_batch(
@@ -363,7 +379,7 @@ impl PseudonymService {
                 from,
                 to
             ));
-        Ok(batch)
+        Ok(decode(&batch)?)
     }
 
     /// Transform an encrypted data point encrypted in one session into a data point you can decrypt.
@@ -385,21 +401,25 @@ impl PseudonymService {
     }
 
     /// Transform a batch of encrypted data points encrypted in one session into data points you can decrypt.
+    /// The batch is only decoded at the end: in between, its JSON is passed on as it is.
     /// Notice that the order of the data points in the input and output are NOT the same, to prevent linking.
     /// If you need to preserve the order, you should call the [rekey](Self::rekey) method for each data point individually. (TODO: add a feature flag to preserve order)
     pub async fn rekey_batch<T>(
         &mut self,
-        encrypted: EncryptedBatch<T>,
+        encrypted: JsonBatch<T>,
         sessions_from: &EncryptionContexts,
     ) -> Result<EncryptedBatch<T>, PseudonymServiceError>
     where
-        T: Rekeyable + HasStructure + DeserializeOwned + Serialize + Clone + ApiPath,
-        PublicKeyOf<T>: DeserializeOwned + Serialize,
+        T: Rekeyable + HasStructure + DeserializeOwned + ApiPath,
+        PublicKeyOf<T>: DeserializeOwned,
     {
+        if encrypted.is_empty()? {
+            return Ok(encrypted.decode()?);
+        }
         let mut batch = encrypted;
         through_transcryptors!(self, sessions_from, |transcryptor, from, to| batch =
             transcryptor.rekey_batch(batch.clone(), from, to));
-        Ok(batch)
+        Ok(decode(&batch)?)
     }
 
     /// Transform a single encrypted data item into data you can decrypt.
@@ -423,22 +443,26 @@ impl PseudonymService {
     }
 
     /// Transform a batch of encrypted data for different entities into data you can decrypt.
+    /// The batch is only decoded at the end: in between, its JSON is passed on as it is.
     /// Notice that the order of the entities in the input and output are NOT the same, to prevent linking.
     pub async fn transcrypt_batch<T>(
         &mut self,
-        encrypted: EncryptedBatch<T>,
+        encrypted: JsonBatch<T>,
         sessions_from: &EncryptionContexts,
         domain_from: &PseudonymizationDomain,
         domain_to: &PseudonymizationDomain,
     ) -> Result<EncryptedBatch<T>, PseudonymServiceError>
     where
-        T: Transcryptable + HasStructure + DeserializeOwned + Serialize + Clone + ApiPath,
-        PublicKeyOf<T>: DeserializeOwned + Serialize,
+        T: Transcryptable + HasStructure + DeserializeOwned + ApiPath,
+        PublicKeyOf<T>: DeserializeOwned,
     {
+        if encrypted.is_empty()? {
+            return Ok(encrypted.decode()?);
+        }
         let mut batch = encrypted;
         through_transcryptors!(self, sessions_from, |transcryptor, from, to| batch =
             transcryptor.transcrypt_batch(batch.clone(), domain_from, domain_to, from, to));
-        Ok(batch)
+        Ok(decode(&batch)?)
     }
 
     /// Encrypt a message using the [Client]'s current session.
