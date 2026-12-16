@@ -1,5 +1,6 @@
 use clap::{Arg, Command};
-use libpep::data::simple::{ElGamalEncryptable, Pseudonym};
+use libpep::data::simple::{ElGamalEncryptable, ElGamalEncrypted, Pseudonym};
+use libpep::keys::PublicKey;
 use paas_client::pseudonym_service::PseudonymService;
 use rand::rng;
 
@@ -26,4 +27,6 @@ pub async fn execute(matches: &clap::ArgMatches, service: &mut PseudonymService)
 
     println!("Encrypted pseudonym: {}", encrypted.to_base64());
     println!("Sessions: {}", sessions.encode());
+    let public_keys = service.public_keys().expect("Failed to get public key");
+    println!("Public key: {}", public_keys.pseudonym.to_hex());
 }

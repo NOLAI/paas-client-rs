@@ -1,11 +1,13 @@
 use chrono::Utc;
+use libpep::contexts::{EncryptionContext, PseudonymizationDomain};
 use libpep::data::simple::{ElGamalEncrypted, EncryptedAttribute, EncryptedPseudonym};
-use libpep::factors::{EncryptionContext, PseudonymizationDomain};
 use libpep::keys::distribution::{
-    BlindedAttributeGlobalSecretKey, BlindedGlobalKeys, BlindedPseudonymGlobalSecretKey,
+    BlindedAttributeGlobalSecretKey, BlindedGlobalSecretKey, BlindedGlobalSecretKeys,
+    BlindedPseudonymGlobalSecretKey,
 };
 use libpep::keys::{
-    AttributeGlobalPublicKey, GlobalPublicKeys, PseudonymGlobalPublicKey, PublicKey,
+    AttributeGlobalPublicKey, AttributeSessionPublicKey, GlobalPublicKeys,
+    PseudonymGlobalPublicKey, PseudonymSessionPublicKey, PublicKey,
 };
 use paas_api::config::{PAASConfig, TranscryptorConfig};
 use paas_api::status::{StatusResponse, VersionInfo};
@@ -14,12 +16,14 @@ use paas_client::pseudonym_service::PseudonymService;
 use paas_client::sessions::EncryptionContexts;
 use std::collections::HashMap;
 
+const PUBLIC_KEY: &str = "b408b8dcf99dcf1f9b93692abc66b89bf1869bdd1a24d594d6dea66c5a840262";
+
 #[tokio::test]
 async fn test_create_pep_client() {
     let mut server = mockito::Server::new_async().await;
 
     let config = PAASConfig {
-        blinded_global_keys: BlindedGlobalKeys {
+        blinded_global_keys: BlindedGlobalSecretKeys {
             pseudonym: BlindedPseudonymGlobalSecretKey::from_hex(
                 "dbf0d6e82ea1147350c1c613ba4ef160e35f3572c681b62f6f01e4606a5f0b06",
             )
@@ -105,7 +109,7 @@ async fn test_pseudonymize() {
     let mut server = mockito::Server::new_async().await;
 
     let config = PAASConfig {
-        blinded_global_keys: BlindedGlobalKeys {
+        blinded_global_keys: BlindedGlobalSecretKeys {
             pseudonym: BlindedPseudonymGlobalSecretKey::from_hex(
                 "dbf0d6e82ea1147350c1c613ba4ef160e35f3572c681b62f6f01e4606a5f0b06",
             )
@@ -172,7 +176,7 @@ async fn test_pseudonymize() {
     let _pseudonymize = server.mock("POST", "/pseudonymize/pseudonym")
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(r#"{"result": "gqmiHiFA8dMdNtbCgsJ-EEfT9fjTV91BrfcHKN57e2vaLR2_UJEVExd6o9tdZg7vKGQklYZwV3REOaOQedKtUA=="}"#)
+        .with_body(r#"{"result": "gqmiHiFA8dMdNtbCgsJ-EEfT9fjTV91BrfcHKN57e2vaLR2_UJEVExd6o9tdZg7vKGQklYZwV3REOaOQedKtUA==", "public_key": "301102f578ed8ffa6155828db658615c14e488aebf34efb24076ee5ccf1daf2e"}"#)
         .create();
 
     let auths = SystemAuths::from_auths(HashMap::from([
@@ -208,7 +212,13 @@ async fn test_pseudonymize() {
         .await
         .expect("Failed to create service");
     let result = service
-        .pseudonymize(&encrypted_pseudonym, &sessions, &domain_from, &domain_to)
+        .pseudonymize(
+            &encrypted_pseudonym,
+            &PseudonymSessionPublicKey::from_hex(PUBLIC_KEY).unwrap(),
+            &sessions,
+            &domain_from,
+            &domain_to,
+        )
         .await
         .expect("Failed to pseudonymize");
     // We dont test the actual result, just check with the content of the mock response
@@ -220,7 +230,7 @@ async fn test_rekey() {
     let mut server = mockito::Server::new_async().await;
 
     let config = PAASConfig {
-        blinded_global_keys: BlindedGlobalKeys {
+        blinded_global_keys: BlindedGlobalSecretKeys {
             pseudonym: BlindedPseudonymGlobalSecretKey::from_hex(
                 "dbf0d6e82ea1147350c1c613ba4ef160e35f3572c681b62f6f01e4606a5f0b06",
             )
@@ -289,7 +299,7 @@ async fn test_rekey() {
         .mock("POST", "/rekey/attribute")
         .with_status(200)
         .with_header("Content-Type", "application/json")
-        .with_body(r#"{"result": "gqmiHiFA8dMdNtbCgsJ-EEfT9fjTV91BrfcHKN57e2vaLR2_UJEVExd6o9tdZg7vKGQklYZwV3REOaOQedKtUA=="}"#)
+        .with_body(r#"{"result": "gqmiHiFA8dMdNtbCgsJ-EEfT9fjTV91BrfcHKN57e2vaLR2_UJEVExd6o9tdZg7vKGQklYZwV3REOaOQedKtUA==", "public_key": "301102f578ed8ffa6155828db658615c14e488aebf34efb24076ee5ccf1daf2e"}"#)
         .create();
 
     let auths = SystemAuths::from_auths(HashMap::from([
@@ -322,7 +332,11 @@ async fn test_rekey() {
         .await
         .expect("Failed to create service");
     let result = service
-        .rekey(&encrypted_attribute, &sessions)
+        .rekey(
+            &encrypted_attribute,
+            &AttributeSessionPublicKey::from_hex(PUBLIC_KEY).unwrap(),
+            &sessions,
+        )
         .await
         .expect("Failed to rekey");
     // We dont test the actual result, just check with the content of the mock response

@@ -1,20 +1,35 @@
 use crate::auth::{Auth, AuthError, RequestBuilderExt};
+use libpep::contexts::{EncryptionContext, PseudonymizationDomain};
 use libpep::data::traits::{HasStructure, Pseudonymizable, Rekeyable, Transcryptable};
-use libpep::factors::{EncryptionContext, PseudonymizationDomain};
 use libpep::keys::distribution::SessionKeyShares;
 use paas_api::config::{PAASConfig, TranscryptorConfig};
+use paas_api::json_batch::JsonBatch;
 use paas_api::paths::ApiPath;
 use paas_api::sessions::{EndSessionRequest, SessionResponse, StartSessionResponse};
 use paas_api::status::{StatusResponse, VersionInfo};
 use paas_api::transcrypt::{
     PseudonymizationBatchRequest, PseudonymizationBatchResponse, PseudonymizationRequest,
-    PseudonymizationResponse, RekeyBatchRequest, RekeyBatchResponse, RekeyRequest, RekeyResponse,
-    TranscryptionBatchRequest, TranscryptionBatchResponse, TranscryptionRequest,
+    PseudonymizationResponse, PublicKeyOf, RekeyBatchRequest, RekeyBatchResponse, RekeyRequest,
+    RekeyResponse, TranscryptionBatchRequest, TranscryptionBatchResponse, TranscryptionRequest,
     TranscryptionResponse,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::sync::Arc;
+use std::time::Duration;
+use tracing::instrument;
+
+/// Without a timeout, a transcryptor that does not answer would block its callers forever.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const TIMEOUT: Duration = Duration::from_secs(60);
+
+/// One HTTP client per transcryptor, as it keeps connections open between requests.
+fn http_client() -> Result<reqwest::Client, TranscryptorError> {
+    Ok(reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(TIMEOUT)
+        .build()?)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum TranscryptorError {
@@ -73,6 +88,7 @@ pub struct TranscryptorClient {
     pub(crate) session_id: Option<EncryptionContext>,
     pub(crate) sks: Option<SessionKeyShares>,
     auth: Arc<dyn Auth>,
+    http: reqwest::Client,
 }
 impl TranscryptorClient {
     /// Create a new TranscryptorClient with the given configuration.
@@ -91,6 +107,7 @@ impl TranscryptorClient {
             auth,
             session_id: None,
             sks: None,
+            http: http_client()?,
         };
         client.check_status().await.and(Ok(client))
     }
@@ -107,6 +124,7 @@ impl TranscryptorClient {
             auth,
             session_id: None,
             sks: None,
+            http: http_client()?,
         };
         client.check_status().await.and(Ok(client))
     }
@@ -129,6 +147,7 @@ impl TranscryptorClient {
             auth,
             session_id: Some(session_id),
             sks: Some(sks),
+            http: http_client()?,
         };
         client.check_status().await.and(Ok(client))
     }
@@ -148,6 +167,21 @@ impl TranscryptorClient {
             paas_api::paths::API_BASE,
             path
         )
+    }
+    async fn post<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, TranscryptorError> {
+        let response = self
+            .http
+            .post(self.make_url(path))
+            .with_auth(&self.auth)
+            .await?
+            .json(body)
+            .send()
+            .await?;
+        self.process_response(response).await
     }
     async fn process_response<T>(&self, response: reqwest::Response) -> Result<T, TranscryptorError>
     where
@@ -179,7 +213,8 @@ impl TranscryptorClient {
 
     /// Check the status of the transcryptor.
     pub async fn check_status(&mut self) -> Result<(), TranscryptorError> {
-        let response = reqwest::Client::new()
+        let response = self
+            .http
             .get(self.make_url(paas_api::paths::STATUS))
             .send()
             .await?;
@@ -207,7 +242,8 @@ impl TranscryptorClient {
 
     /// Verify the config of a system
     pub async fn check_config(&mut self) -> Result<PAASConfig, TranscryptorError> {
-        let response = reqwest::Client::new()
+        let response = self
+            .http
             .get(self.make_url(paas_api::paths::CONFIG))
             .with_auth(&self.auth)
             .await?
@@ -235,10 +271,12 @@ impl TranscryptorClient {
     }
 
     /// Start a new session with the transcryptor.
+    #[instrument(skip_all, err, fields(system_id = %self.config.system_id))]
     pub async fn start_session(
         &mut self,
     ) -> Result<(EncryptionContext, SessionKeyShares), TranscryptorError> {
-        let response = reqwest::Client::new()
+        let response = self
+            .http
             .post(self.make_url(paas_api::paths::SESSIONS_START))
             .with_auth(&self.auth)
             .await?
@@ -256,7 +294,8 @@ impl TranscryptorClient {
 
     /// Get all currently active sessions.
     pub async fn get_sessions(&mut self) -> Result<Vec<EncryptionContext>, TranscryptorError> {
-        let response = reqwest::Client::new()
+        let response = self
+            .http
             .get(self.make_url(paas_api::paths::SESSIONS_GET))
             .with_auth(&self.auth)
             .await?
@@ -276,7 +315,8 @@ impl TranscryptorClient {
                 .clone()
                 .ok_or(TranscryptorError::NoSessionToEnd)?,
         };
-        let response = reqwest::Client::new()
+        let response = self
+            .http
             .post(self.make_url(paas_api::paths::SESSIONS_END))
             .with_auth(&self.auth)
             .await?
@@ -294,54 +334,50 @@ impl TranscryptorClient {
         Ok(())
     }
 
-    /// Ask the transcryptor pseudonymize an encrypted pseudonym.
+    /// Ask the transcryptor to pseudonymize an encrypted pseudonym.
+    /// `public_key` is the key it is encrypted under. Returns the result with the key that is encrypted
+    /// under.
+    #[instrument(skip_all, err, fields(system_id = %self.config.system_id))]
     pub async fn pseudonymize<T>(
         &self,
         encrypted: &T,
+        public_key: &PublicKeyOf<T>,
         domain_from: &PseudonymizationDomain,
         domain_to: &PseudonymizationDomain,
         session_from: &EncryptionContext,
         session_to: &EncryptionContext,
-    ) -> Result<T, TranscryptorError>
+    ) -> Result<(T, PublicKeyOf<T>), TranscryptorError>
     where
         T: Pseudonymizable + DeserializeOwned + Serialize + Clone + ApiPath,
+        PublicKeyOf<T>: DeserializeOwned + Serialize,
     {
         let request = PseudonymizationRequest {
             encrypted: encrypted.clone(),
+            public_key: *public_key,
             domain_from: domain_from.clone(),
             domain_to: domain_to.clone(),
             session_from: session_from.clone(),
             session_to: session_to.clone(),
         };
-        let response = reqwest::Client::new()
-            .post(self.make_url(paas_api::paths::pseudonymize_path::<T>().as_str()))
-            .with_auth(&self.auth)
-            .await?
-            .json(&request)
-            .send()
+        let response: PseudonymizationResponse<T> = self
+            .post(&paas_api::paths::pseudonymize_path::<T>(), &request)
             .await?;
-        let pseudo_response = self
-            .process_response::<PseudonymizationResponse<T>>(response)
-            .await?;
-        Ok(pseudo_response.result)
+        Ok((response.result, response.public_key))
     }
 
     /// Ask the transcryptor to pseudonymize a batch of encrypted pseudonyms.
+    #[instrument(skip_all, err, fields(system_id = %self.config.system_id, size = ?encrypted))]
     pub async fn pseudonymize_batch<T>(
         &self,
-        encrypted: Vec<T>,
+        encrypted: JsonBatch<T>,
         domain_from: &PseudonymizationDomain,
         domain_to: &PseudonymizationDomain,
         session_from: &EncryptionContext,
         session_to: &EncryptionContext,
-    ) -> Result<Vec<T>, TranscryptorError>
+    ) -> Result<JsonBatch<T>, TranscryptorError>
     where
-        T: Pseudonymizable + DeserializeOwned + Serialize + Clone + ApiPath + HasStructure,
+        T: Pseudonymizable + HasStructure + ApiPath,
     {
-        if encrypted.is_empty() {
-            return Ok(vec![]);
-        }
-
         let request = PseudonymizationBatchRequest {
             encrypted,
             domain_from: domain_from.clone(),
@@ -349,125 +385,105 @@ impl TranscryptorClient {
             session_from: session_from.clone(),
             session_to: session_to.clone(),
         };
-        let response = reqwest::Client::new()
-            .post(self.make_url(paas_api::paths::pseudonymize_batch_path::<T>().as_str()))
-            .with_auth(&self.auth)
-            .await?
-            .json(&request)
-            .send()
+        let response: PseudonymizationBatchResponse<T> = self
+            .post(&paas_api::paths::pseudonymize_batch_path::<T>(), &request)
             .await?;
-        let pseudo_response = self
-            .process_response::<PseudonymizationBatchResponse<T>>(response)
-            .await?;
-        Ok(pseudo_response.result)
+        Ok(response.result)
     }
 
-    /// Ask the transcryptor rekey an encrypted data point.
+    /// Ask the transcryptor to rekey an encrypted data point.
+    /// `public_key` is the key it is encrypted under. Returns the result with the key that is encrypted
+    /// under.
+    #[instrument(skip_all, err, fields(system_id = %self.config.system_id))]
     pub async fn rekey<T>(
         &self,
         encrypted: &T,
+        public_key: &PublicKeyOf<T>,
         session_from: &EncryptionContext,
         session_to: &EncryptionContext,
-    ) -> Result<T, TranscryptorError>
+    ) -> Result<(T, PublicKeyOf<T>), TranscryptorError>
     where
         T: Rekeyable + DeserializeOwned + Serialize + Clone + ApiPath,
+        PublicKeyOf<T>: DeserializeOwned + Serialize,
     {
         let request = RekeyRequest {
             encrypted: encrypted.clone(),
+            public_key: *public_key,
             session_from: session_from.clone(),
             session_to: session_to.clone(),
         };
-        let response = reqwest::Client::new()
-            .post(self.make_url(paas_api::paths::rekey_path::<T>().as_str()))
-            .with_auth(&self.auth)
-            .await?
-            .json(&request)
-            .send()
+        let response: RekeyResponse<T> = self
+            .post(&paas_api::paths::rekey_path::<T>(), &request)
             .await?;
-        let rekey_response = self.process_response::<RekeyResponse<T>>(response).await?;
-        Ok(rekey_response.result)
+        Ok((response.result, response.public_key))
     }
 
     /// Ask the transcryptor to rekey a batch of encrypted data points.
+    #[instrument(skip_all, err, fields(system_id = %self.config.system_id, size = ?encrypted))]
     pub async fn rekey_batch<T>(
         &self,
-        encrypted: Vec<T>,
+        encrypted: JsonBatch<T>,
         session_from: &EncryptionContext,
         session_to: &EncryptionContext,
-    ) -> Result<Vec<T>, TranscryptorError>
+    ) -> Result<JsonBatch<T>, TranscryptorError>
     where
-        T: Rekeyable + DeserializeOwned + Serialize + Clone + ApiPath + HasStructure,
+        T: Rekeyable + HasStructure + ApiPath,
     {
-        if encrypted.is_empty() {
-            return Ok(vec![]);
-        }
-
         let request = RekeyBatchRequest {
             encrypted,
             session_from: session_from.clone(),
             session_to: session_to.clone(),
         };
-        let response = reqwest::Client::new()
-            .post(self.make_url(paas_api::paths::rekey_batch_path::<T>().as_str()))
-            .with_auth(&self.auth)
-            .await?
-            .json(&request)
-            .send()
+        let response: RekeyBatchResponse<T> = self
+            .post(&paas_api::paths::rekey_batch_path::<T>(), &request)
             .await?;
-        let rekey_response = self
-            .process_response::<RekeyBatchResponse<T>>(response)
-            .await?;
-        Ok(rekey_response.result)
+        Ok(response.result)
     }
 
     /// Ask the transcryptor to transcrypt data consisting of multiple pseudonyms and data points belonging to different entities.
+    /// `public_key` is the key it is encrypted under. Returns the result with the key that is encrypted
+    /// under.
+    #[instrument(skip_all, err, fields(system_id = %self.config.system_id))]
     pub async fn transcrypt<T>(
         &self,
         encrypted: &T,
+        public_key: &PublicKeyOf<T>,
         domain_from: &PseudonymizationDomain,
         domain_to: &PseudonymizationDomain,
         session_from: &EncryptionContext,
         session_to: &EncryptionContext,
-    ) -> Result<T, TranscryptorError>
+    ) -> Result<(T, PublicKeyOf<T>), TranscryptorError>
     where
         T: Transcryptable + DeserializeOwned + Serialize + Clone + ApiPath,
+        PublicKeyOf<T>: DeserializeOwned + Serialize,
     {
         let request = TranscryptionRequest {
             encrypted: encrypted.clone(),
+            public_key: *public_key,
             domain_from: domain_from.clone(),
             domain_to: domain_to.clone(),
             session_from: session_from.clone(),
             session_to: session_to.clone(),
         };
-        let response = reqwest::Client::new()
-            .post(self.make_url(paas_api::paths::transcrypt_path::<T>().as_str()))
-            .with_auth(&self.auth)
-            .await?
-            .json(&request)
-            .send()
+        let response: TranscryptionResponse<T> = self
+            .post(&paas_api::paths::transcrypt_path::<T>(), &request)
             .await?;
-        let transcrypt_response = self
-            .process_response::<TranscryptionResponse<T>>(response)
-            .await?;
-        Ok(transcrypt_response.result)
+        Ok((response.result, response.public_key))
     }
 
     /// Ask the transcryptor to transcrypt a batch of encrypted data items.
+    #[instrument(skip_all, err, fields(system_id = %self.config.system_id, size = ?encrypted))]
     pub async fn transcrypt_batch<T>(
         &self,
-        encrypted: Vec<T>,
+        encrypted: JsonBatch<T>,
         domain_from: &PseudonymizationDomain,
         domain_to: &PseudonymizationDomain,
         session_from: &EncryptionContext,
         session_to: &EncryptionContext,
-    ) -> Result<Vec<T>, TranscryptorError>
+    ) -> Result<JsonBatch<T>, TranscryptorError>
     where
-        T: Transcryptable + DeserializeOwned + Serialize + Clone + ApiPath + HasStructure,
+        T: Transcryptable + HasStructure + ApiPath,
     {
-        if encrypted.is_empty() {
-            return Ok(vec![]);
-        }
-
         let request = TranscryptionBatchRequest {
             encrypted,
             domain_from: domain_from.clone(),
@@ -475,17 +491,10 @@ impl TranscryptorClient {
             session_from: session_from.clone(),
             session_to: session_to.clone(),
         };
-        let response = reqwest::Client::new()
-            .post(self.make_url(paas_api::paths::transcrypt_batch_path::<T>().as_str()))
-            .with_auth(&self.auth)
-            .await?
-            .json(&request)
-            .send()
+        let response: TranscryptionBatchResponse<T> = self
+            .post(&paas_api::paths::transcrypt_batch_path::<T>(), &request)
             .await?;
-        let transcrypt_response = self
-            .process_response::<TranscryptionBatchResponse<T>>(response)
-            .await?;
-        Ok(transcrypt_response.result)
+        Ok(response.result)
     }
 }
 
@@ -521,6 +530,7 @@ mod tests {
             session_id: None,
             sks: None,
             auth,
+            http: reqwest::Client::new(),
         };
 
         let mut server = Server::new_async().await;
